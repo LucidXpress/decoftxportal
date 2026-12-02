@@ -8,7 +8,7 @@ import {
   type DbAppointment,
 } from "@/types/database";
 import { isAllowedUrl } from "@/lib/validation";
-import { createOutlookEvent } from "@/lib/outlook";
+import { syncAppointmentToCentralCalendar } from "@/lib/outlook";
 import { sendAppointmentScheduledEmail, sendPatientAppointmentConfirmationEmail } from "@/lib/email";
 import { sendAppointmentConfirmationSms } from "@/lib/sms";
 import { NextResponse } from "next/server";
@@ -205,46 +205,20 @@ export async function POST(req: Request) {
   }
   const appointment = dbAppointmentToAppointment(row, doctor);
 
-  // Add to Outlook calendars if connected (reception + assigned doctor)
+  // Sync to the ONE central Outlook calendar (schedule@decoftexas.com by
+  // default), no matter which reception user created the appointment.
+  // Doctor calendars are intentionally NOT synced anymore.
   const start = new Date(row.appointment_date);
-  const end = new Date(start.getTime() + row.duration_minutes * 60 * 1000);
-  const eventTitle = `${row.patient_name} – ${row.exam_type}`;
-  const eventBody = [
-    row.internal_notes && `Notes: ${row.internal_notes}`,
-    row.added_by && `Added by: ${row.added_by}`,
-    row.onedrive_link && `OneDrive: ${row.onedrive_link}`,
-    row.street_address &&
-      `Address: ${row.street_address}${row.city ? `, ${row.city}` : ""}${row.state ? `, ${row.state}` : ""}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
   const doctorCategory = doctor?.name?.trim() || null;
-  const outlookEvent = {
-    subject: eventTitle,
-    start,
-    end,
-    body: eventBody || undefined,
-    categories: doctorCategory ? [doctorCategory] : undefined,
-  };
-  // Sync to the connected reception calendar. Doctor accounts are name-only now,
-  // so doctor calendar push is best-effort only if they still have tokens.
-  const outlookResult = await createOutlookEvent(session.user.id, outlookEvent);
+  const outlookResult = await syncAppointmentToCentralCalendar(row, doctorCategory);
   if (!outlookResult.ok) {
-    console.error("[Appointment] Outlook sync failed for reception user.", {
+    console.error("[Appointment] Outlook sync failed for central calendar.", {
       appointmentId: row.id,
-      userId: session.user.id,
+      createdByUserId: session.user.id,
       error: outlookResult.error,
     });
-  }
-  if (row.assigned_doctor_id) {
-    const doctorOutlook = await createOutlookEvent(row.assigned_doctor_id, outlookEvent);
-    if (!doctorOutlook.ok) {
-      console.info("[Appointment] Outlook sync skipped/failed for assigned doctor.", {
-        appointmentId: row.id,
-        doctorId: row.assigned_doctor_id,
-        error: doctorOutlook.error,
-      });
-    }
+  } else if (outlookResult.eventId) {
+    row.outlook_event_id = outlookResult.eventId;
   }
 
   // Email the assigned doctor when they have an email address

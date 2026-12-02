@@ -1,5 +1,5 @@
 import { auth } from "@/auth";
-import { MICROSOFT_SCOPES } from "@/lib/outlook";
+import { MICROSOFT_SCOPES, getOutlookCalendarEmail } from "@/lib/outlook";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import crypto from "crypto";
@@ -33,6 +33,10 @@ export async function GET() {
     scope: MICROSOFT_SCOPES,
     state,
     response_mode: "query",
+    // Always show the account picker so a browser signed into the wrong
+    // Microsoft account can't silently connect the wrong calendar.
+    prompt: "select_account",
+    login_hint: getOutlookCalendarEmail(),
   });
   const url = `${MICROSOFT_AUTHORIZE_URL}?${params.toString()}`;
   return NextResponse.redirect(url);

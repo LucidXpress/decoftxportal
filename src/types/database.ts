@@ -36,6 +36,7 @@ export type DbAppointment = {
   created_at: string;
   updated_at: string;
   assigned_doctor_id: string | null;
+  outlook_event_id: string | null;
 };
 
 /** App-facing user (camelCase) */
@@ -70,6 +71,7 @@ export type Appointment = {
   createdAt: string;
   updatedAt: string;
   assignedDoctorId: string | null;
+  outlookEventId: string | null;
   assignedDoctor: { id: string; name: string | null; email: string | null } | null;
 };
 
@@ -109,6 +111,7 @@ export function dbAppointmentToAppointment(
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     assignedDoctorId: row.assigned_doctor_id,
+    outlookEventId: row.outlook_event_id ?? null,
     assignedDoctor: doctor ?? null,
   };
 }

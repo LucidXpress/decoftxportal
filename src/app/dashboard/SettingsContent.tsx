@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { signOut } from "next-auth/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
@@ -19,37 +19,72 @@ export function SettingsContent({ userName }: { userName: string }) {
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [outlookConfigured, setOutlookConfigured] = useState(false);
-  const [outlookConnected, setOutlookConnected] = useState(false);
+  const [, setOutlookConnected] = useState(false);
   const [outlookDisconnecting, setOutlookDisconnecting] = useState(false);
+  const [outlookCentralConnected, setOutlookCentralConnected] = useState(false);
+  const [outlookExpectedAccount, setOutlookExpectedAccount] = useState("schedule@decoftexas.com");
+  const [outlookConnectedAccount, setOutlookConnectedAccount] = useState<string | null>(null);
+  const [outlookIsCentralHolder, setOutlookIsCentralHolder] = useState(false);
+  const [outlookResyncing, setOutlookResyncing] = useState(false);
+  const [outlookMessage, setOutlookMessage] = useState<string | null>(null);
 
   useEffect(() => {
     const outlook = searchParams.get("outlook");
     const message = searchParams.get("message");
     if (outlook === "connected") {
       setOutlookConnected(true);
-      setSuccess("Outlook calendar connected. New appointments will be added to your calendar.");
+      setOutlookCentralConnected(true);
+      setSuccess("Outlook calendar connected. All new appointments will be added to the central calendar.");
       router.replace("/dashboard/settings", { scroll: false });
     } else if (outlook === "error") {
       setError(
         message === "not_configured"
           ? "Outlook integration is not configured. Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET."
-          : message === "token_exchange_failed"
-            ? "Could not connect to Outlook. Please try again."
-            : "Outlook connection failed. Please try again."
+          : message === "wrong_account"
+            ? `Wrong Microsoft account. You must connect as ${outlookExpectedAccount} — that is the only calendar appointments sync to. Please try again and pick that account.`
+            : message === "token_exchange_failed"
+              ? "Could not connect to Outlook. Please try again."
+              : "Outlook connection failed. Please try again."
       );
       router.replace("/dashboard/settings", { scroll: false });
     }
-  }, [searchParams, router]);
+  }, [searchParams, router, outlookExpectedAccount]);
 
-  useEffect(() => {
+  const refreshOutlookStatus = useCallback(() => {
     fetch("/api/settings/outlook")
       .then((r) => r.json())
       .then((data) => {
         setOutlookConfigured(!!data.configured);
         setOutlookConnected(!!data.connected);
+        setOutlookCentralConnected(!!data.centralConnected);
+        if (data.expectedAccountEmail) setOutlookExpectedAccount(data.expectedAccountEmail);
+        setOutlookConnectedAccount(data.connectedAccountEmail ?? null);
+        setOutlookIsCentralHolder(!!data.isCentralCalendarHolder);
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    refreshOutlookStatus();
+  }, [refreshOutlookStatus]);
+
+  const handleOutlookResync = async () => {
+    setOutlookResyncing(true);
+    setOutlookMessage(null);
+    try {
+      const res = await fetch("/api/settings/outlook", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setOutlookMessage((data.error as string) ?? "Resync failed.");
+        return;
+      }
+      setOutlookMessage(
+        `Resync complete: ${data.created ?? 0} created, ${data.updated ?? 0} updated, ${data.failed ?? 0} failed (${data.total ?? 0} upcoming appointments).`
+      );
+    } finally {
+      setOutlookResyncing(false);
+    }
+  };
 
   const handleChangePassword = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -197,20 +232,61 @@ export function SettingsContent({ userName }: { userName: string }) {
           Outlook calendar
         </h2>
         <p className="mt-1 text-sm text-[var(--dec-muted)]">
-          Connect your Outlook calendar so new appointments are added automatically to your calendar and the assigned doctor&apos;s calendar (if they have connected theirs).
+          All appointments sync to one central calendar: <strong>{outlookExpectedAccount}</strong>.
+          Whoever clicks Connect must sign in to Microsoft as that account — any other account is rejected.
+          Edits, cancellations, and deletions sync to that calendar too.
         </p>
         {outlookConfigured ? (
-          <div className="mt-6 flex flex-wrap items-center gap-3">
-            {outlookConnected ? (
-              <>
-                <span className="text-sm font-medium text-emerald-700">Calendar connected</span>
+          <div className="mt-6 flex flex-col gap-3">
+            {outlookCentralConnected ? (
+              <span className="text-sm font-medium text-emerald-700">
+                Central calendar connected as {outlookExpectedAccount}
+                {outlookIsCentralHolder ? " (connected by you)" : ""}
+              </span>
+            ) : (
+              <span className="text-sm font-medium text-amber-700">
+                Central calendar ({outlookExpectedAccount}) is not connected — appointments will not appear in Outlook until it is.
+              </span>
+            )}
+            {outlookConnectedAccount && outlookConnectedAccount !== outlookExpectedAccount && (
+              <span className="text-sm text-[var(--dec-muted)]">
+                Your account has an older connection as {outlookConnectedAccount}; it is no longer used for syncing.
+              </span>
+            )}
+            {outlookMessage && (
+              <p className="rounded-lg bg-[var(--dec-light-soft)] p-3 text-sm text-[var(--dec-text)]">{outlookMessage}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {!outlookCentralConnected && (
+                <Link
+                  href="/api/auth/microsoft"
+                  className="rounded-full bg-[var(--dec-base)] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[var(--dec-base-hover)] hover:shadow"
+                >
+                  Connect {outlookExpectedAccount}
+                </Link>
+              )}
+              {outlookCentralConnected && (
+                <button
+                  type="button"
+                  onClick={handleOutlookResync}
+                  disabled={outlookResyncing}
+                  className="rounded-full bg-[var(--dec-base)] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[var(--dec-base-hover)] hover:shadow disabled:opacity-60"
+                >
+                  {outlookResyncing ? "Resyncing…" : "Resync upcoming appointments"}
+                </button>
+              )}
+              {outlookIsCentralHolder && (
                 <button
                   type="button"
                   onClick={async () => {
                     setOutlookDisconnecting(true);
                     try {
                       const res = await fetch("/api/settings/outlook", { method: "DELETE" });
-                      if (res.ok) setOutlookConnected(false);
+                      if (res.ok) {
+                        setOutlookConnected(false);
+                        setOutlookCentralConnected(false);
+                        setOutlookIsCentralHolder(false);
+                      }
                     } finally {
                       setOutlookDisconnecting(false);
                     }
@@ -220,15 +296,13 @@ export function SettingsContent({ userName }: { userName: string }) {
                 >
                   {outlookDisconnecting ? "Disconnecting…" : "Disconnect"}
                 </button>
-              </>
-            ) : (
-              <Link
-                href="/api/auth/microsoft"
-                className="rounded-full bg-[var(--dec-base)] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[var(--dec-base-hover)] hover:shadow"
-              >
-                Connect Outlook
-              </Link>
-            )}
+              )}
+              {outlookCentralConnected && outlookIsCentralHolder && (
+                <Link href="/api/auth/microsoft" className="text-sm font-medium text-[var(--dec-base)] hover:underline">
+                  Reconnect
+                </Link>
+              )}
+            </div>
           </div>
         ) : (
           <p className="mt-4 text-sm text-[var(--dec-muted)]">

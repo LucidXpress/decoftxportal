@@ -2,6 +2,7 @@ import { auth } from "@/auth";
 import { createClient } from "@/lib/supabase/server";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { dbAppointmentToAppointment, type DbAppointment } from "@/types/database";
+import { deleteOutlookEvent, getCentralOutlookUserId, syncAppointmentToCentralCalendar } from "@/lib/outlook";
 import { isAllowedUrl } from "@/lib/validation";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -105,8 +106,27 @@ export async function PATCH(
     const { data: u } = await supabase.from("users").select("id, name, email").eq("id", row.assigned_doctor_id).single();
     if (u) doctor = { id: u.id, name: u.name, email: u.email };
   }
+
+  // Keep the central Outlook calendar in sync: updates move the event,
+  // cancelling removes it. Best-effort — the portal update already saved.
+  const outlookResult = await syncAppointmentToCentralCalendar(row, doctor?.name ?? null);
+  if (!outlookResult.ok) {
+    console.error("[Appointment] Outlook sync failed on update.", {
+      appointmentId: row.id,
+      error: outlookResult.error,
+    });
+  } else if (outlookResult.action === "deleted") {
+    row.outlook_event_id = null;
+  } else if (outlookResult.eventId) {
+    row.outlook_event_id = outlookResult.eventId;
+  }
+
   const appointment = dbAppointmentToAppointment(row, doctor);
-  return NextResponse.json(appointment);
+  return NextResponse.json({
+    ...appointment,
+    outlookSynced: outlookResult.ok,
+    outlookError: outlookResult.ok ? null : outlookResult.error ?? "Outlook sync failed.",
+  });
 }
 
 export async function GET(
@@ -158,12 +178,31 @@ export async function DELETE(
   const supabase = await createClient();
   const { data: existing, error: existingError } = await supabase
     .from("appointments")
-    .select("id")
+    .select("id, outlook_event_id")
     .eq("id", id)
     .maybeSingle();
   if (existingError) return NextResponse.json({ error: existingError.message }, { status: 500 });
   if (!existing) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+
+  // Remove the event from the central Outlook calendar first (best-effort).
+  if (existing.outlook_event_id) {
+    const { userId, error: centralError } = await getCentralOutlookUserId();
+    if (userId) {
+      const deleted = await deleteOutlookEvent(userId, existing.outlook_event_id);
+      if (!deleted.ok) {
+        console.error("[Appointment] Outlook delete failed on appointment delete.", {
+          appointmentId: id,
+          error: deleted.error,
+        });
+      }
+    } else {
+      console.error("[Appointment] Could not resolve central Outlook calendar on delete.", {
+        appointmentId: id,
+        error: centralError,
+      });
+    }
   }
 
   const { error } = await supabase

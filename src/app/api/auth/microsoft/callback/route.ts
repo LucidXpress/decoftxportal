@@ -1,6 +1,11 @@
 import { auth } from "@/auth";
 import { createClient } from "@/lib/supabase/server";
-import { createOutlookEvent } from "@/lib/outlook";
+import {
+  getMicrosoftAccountEmail,
+  getOutlookCalendarEmail,
+  syncAppointmentToCentralCalendar,
+  type OutlookAppointmentRow,
+} from "@/lib/outlook";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 
@@ -56,7 +61,7 @@ export async function GET(req: Request) {
     body: params.toString(),
   });
   if (!tokenRes.ok) {
-    const err = await tokenRes.text();
+    await tokenRes.text();
     settingsUrl.searchParams.set("outlook", "error");
     settingsUrl.searchParams.set("message", "token_exchange_failed");
     return NextResponse.redirect(settingsUrl);
@@ -72,54 +77,84 @@ export async function GET(req: Request) {
     return NextResponse.redirect(settingsUrl);
   }
 
+  // Verify WHICH Microsoft account just authorized. Appointments must only
+  // ever land on the central calendar account (default schedule@decoftexas.com);
+  // a wrong-account connect is rejected instead of silently storing its tokens.
+  const expectedAccount = getOutlookCalendarEmail();
+  const connectedAccount = await getMicrosoftAccountEmail(tokenData.access_token);
+  if (!connectedAccount) {
+    settingsUrl.searchParams.set("outlook", "error");
+    settingsUrl.searchParams.set("message", "account_lookup_failed");
+    return NextResponse.redirect(settingsUrl);
+  }
+  if (connectedAccount !== expectedAccount) {
+    console.error("[Outlook] Connect rejected: wrong Microsoft account.", {
+      userId: session.user.id,
+      connectedAccount,
+      expectedAccount,
+    });
+    settingsUrl.searchParams.set("outlook", "error");
+    settingsUrl.searchParams.set("message", "wrong_account");
+    return NextResponse.redirect(settingsUrl);
+  }
+
   const expiresAt = new Date(
     Date.now() + (tokenData.expires_in ?? 3600) * 1000
   ).toISOString();
   const supabase = await createClient();
-  await supabase
+  const { error: saveError } = await supabase
     .from("users")
     .update({
       microsoft_access_token: tokenData.access_token,
       microsoft_refresh_token: tokenData.refresh_token,
       microsoft_token_expires_at: expiresAt,
+      microsoft_account_email: connectedAccount,
       updated_at: new Date().toISOString(),
     })
     .eq("id", session.user.id);
+  if (saveError) {
+    console.error("[Outlook] Could not save tokens.", { userId: session.user.id, error: saveError.message });
+    settingsUrl.searchParams.set("outlook", "error");
+    settingsUrl.searchParams.set("message", "save_failed");
+    return NextResponse.redirect(settingsUrl);
+  }
+  console.info("[Outlook] Central calendar connected.", { userId: session.user.id, connectedAccount });
 
-  // Backfill existing upcoming appointments to Outlook on initial connect/reconnect.
-  // This is best-effort: we keep connect success even if some event syncs fail.
+  // Backfill existing upcoming appointments to the central calendar.
+  // Idempotent: syncAppointmentToCentralCalendar skips/updates rows that
+  // already have an outlook_event_id instead of duplicating them.
   try {
-    const role = (session.user as { role?: string }).role ?? "reception";
     const nowIso = new Date().toISOString();
-    let query = supabase
+    const { data: rows } = await supabase
       .from("appointments")
-      .select("id, patient_name, exam_type, appointment_date, duration_minutes, internal_notes, added_by, onedrive_link, street_address, city, state, assigned_doctor_id, status")
+      .select("id, patient_name, exam_type, appointment_date, duration_minutes, internal_notes, added_by, onedrive_link, street_address, city, state, assigned_doctor_id, status, outlook_event_id")
       .gte("appointment_date", nowIso)
       .neq("status", "cancelled")
       .order("appointment_date", { ascending: true });
-    if (role === "doctor") {
-      query = query.eq("assigned_doctor_id", session.user.id);
+    const doctorIds = [...new Set((rows ?? []).map((r) => r.assigned_doctor_id).filter(Boolean))] as string[];
+    const doctorNames: Record<string, string | null> = {};
+    if (doctorIds.length > 0) {
+      const { data: doctors } = await supabase.from("users").select("id, name").in("id", doctorIds);
+      doctors?.forEach((d) => (doctorNames[d.id] = d.name));
     }
-    const { data: rows } = await query;
+    let created = 0;
+    let updated = 0;
+    let failed = 0;
     for (const row of rows ?? []) {
-      const start = new Date(row.appointment_date);
-      const end = new Date(start.getTime() + row.duration_minutes * 60 * 1000);
-      const subject = `${row.patient_name} – ${row.exam_type}`;
-      const body = [
-        row.internal_notes && `Notes: ${row.internal_notes}`,
-        row.added_by && `Added by: ${row.added_by}`,
-        row.onedrive_link && `OneDrive: ${row.onedrive_link}`,
-        row.street_address &&
-          `Address: ${row.street_address}${row.city ? `, ${row.city}` : ""}${row.state ? `, ${row.state}` : ""}`,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      await createOutlookEvent(session.user.id, { subject, start, end, body: body || undefined });
+      const result = await syncAppointmentToCentralCalendar(
+        row as OutlookAppointmentRow,
+        row.assigned_doctor_id ? doctorNames[row.assigned_doctor_id] ?? null : null
+      );
+      if (result.action === "created") created++;
+      else if (result.action === "updated") updated++;
+      else if (!result.ok) failed++;
     }
     console.info("[Outlook] Backfilled existing appointments after connect.", {
       userId: session.user.id,
-      count: (rows ?? []).length,
-      role,
+      total: (rows ?? []).length,
+      created,
+      updated,
+      failed,
     });
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
