@@ -61,9 +61,27 @@ export async function GET(req: Request) {
     body: params.toString(),
   });
   if (!tokenRes.ok) {
-    await tokenRes.text();
+    const errText = await tokenRes.text().catch(() => "");
+    // Microsoft returns e.g. {"error":"invalid_client","error_description":"AADSTS7000215: ..."}
+    let msError = "";
+    try {
+      const parsed = JSON.parse(errText) as { error?: string; error_description?: string };
+      msError = [parsed.error, parsed.error_description?.match(/AADSTS\d+/)?.[0] ?? parsed.error_description]
+        .filter(Boolean)
+        .join(" ");
+    } catch {
+      msError = errText.slice(0, 200);
+    }
+    console.error("[Outlook] Token exchange failed.", {
+      userId: session.user.id,
+      status: tokenRes.status,
+      redirectUri,
+      error: msError,
+      body: errText.slice(0, 800),
+    });
     settingsUrl.searchParams.set("outlook", "error");
     settingsUrl.searchParams.set("message", "token_exchange_failed");
+    if (msError) settingsUrl.searchParams.set("detail", msError.slice(0, 120));
     return NextResponse.redirect(settingsUrl);
   }
   const tokenData = (await tokenRes.json()) as {

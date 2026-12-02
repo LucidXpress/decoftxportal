@@ -36,14 +36,15 @@ export function SettingsContent({ userName }: { userName: string }) {
       setSuccess("Outlook calendar connected. All new appointments will be added to the central calendar.");
       router.replace("/dashboard/settings", { scroll: false });
     } else if (outlook === "error") {
+      const detail = searchParams.get("detail");
       setError(
         message === "not_configured"
           ? "Outlook integration is not configured. Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET."
           : message === "wrong_account"
             ? `Wrong Microsoft account. You must connect as ${outlookExpectedAccount} — that is the only calendar appointments sync to. Please try again and pick that account.`
             : message === "token_exchange_failed"
-              ? "Could not connect to Outlook. Please try again."
-              : "Outlook connection failed. Please try again."
+              ? `Could not connect to Outlook.${detail ? ` Microsoft said: ${detail}` : " Please try again."}`
+              : `Outlook connection failed.${detail ? ` Microsoft said: ${detail}` : ""}`
       );
       router.replace("/dashboard/settings", { scroll: false });
     }
